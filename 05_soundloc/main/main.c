@@ -27,7 +27,6 @@
 #include "freertos/task.h"
 #include "imu.h"
 #include "mic_array.h"
-#include "speech_stream.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -59,6 +58,14 @@ typedef struct {
 
 static estimate_t s_est;
 static portMUX_TYPE s_est_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* 方向输出的时间中值滤波：最近几帧有效方向逐分量取中值再归一化，
+ * 去掉单帧跳变（反射/瞬时干扰造成的离群方向）。关闭可把 DIR_HIST 改成 1。 */
+#define DIR_HIST  5
+static float s_dir_hist[DIR_HIST][3];
+static int   s_dir_cnt;
+static int   s_dir_pos;
+static int64_t s_dir_t_us;
 
 static inline float max_rms_db(const doa_result_t *r)
 {
@@ -92,7 +99,6 @@ static void publish(const estimate_t *e)
 
 static void on_mic_block(const int32_t *const ch[MIC_NUM], int frames)
 {
-    speech_stream_submit(ch, frames);
     /* 滑动窗口 */
     for (int c = 0; c < MIC_NUM; c++) {
         memmove(&s_win[c][0], &s_win[c][frames],
@@ -115,6 +121,56 @@ static void on_mic_block(const int32_t *const ch[MIC_NUM], int frames)
     memset(&e, 0, sizeof(e));
     doa_process(s_win_ptr, &e.r);
     e.t_us = esp_timer_get_time();
+
+    if (e.r.valid) {
+        if (e.t_us - s_dir_t_us > 300000) {
+            s_dir_cnt = 0;              /* 声音中断较久，丢弃旧历史 */
+        }
+        s_dir_t_us = e.t_us;
+        for (int k = 0; k < 3; k++) {
+            s_dir_hist[s_dir_pos][k] = e.r.dir[k];
+        }
+        s_dir_pos = (s_dir_pos + 1) % DIR_HIST;
+        if (s_dir_cnt < DIR_HIST) {
+            s_dir_cnt++;
+        }
+        if (s_dir_cnt >= 3 && DIR_HIST > 1) {
+            for (int k = 0; k < 3; k++) {
+                float v[DIR_HIST];
+                for (int h = 0; h < s_dir_cnt; h++) {
+                    const int idx = (s_dir_pos - s_dir_cnt + h + DIR_HIST) % DIR_HIST;
+                    v[h] = s_dir_hist[idx][k];
+                }
+                for (int a = 1; a < s_dir_cnt; a++) {
+                    const float t = v[a];
+                    int b = a - 1;
+                    while (b >= 0 && v[b] > t) {
+                        v[b + 1] = v[b];
+                        b--;
+                    }
+                    v[b + 1] = t;
+                }
+                e.r.dir[k] = v[s_dir_cnt / 2];
+            }
+            const float nrm = sqrtf(e.r.dir[0] * e.r.dir[0] + e.r.dir[1] * e.r.dir[1] +
+                                    e.r.dir[2] * e.r.dir[2]);
+            if (nrm > 1e-6f) {
+                for (int k = 0; k < 3; k++) {
+                    e.r.dir[k] /= nrm;
+                }
+            }
+            e.r.az_deg = atan2f(e.r.dir[0], e.r.dir[1]) * RAD2DEG;
+            e.r.mirror_az_deg = 180.0f - e.r.az_deg;
+            float uz = e.r.dir[2];
+            if (uz > 1.0f) {
+                uz = 1.0f;
+            }
+            if (uz < -1.0f) {
+                uz = -1.0f;
+            }
+            e.r.el_deg = asinf(uz) * RAD2DEG;
+        }
+    }
 
     float roll = 0.0f, pitch = 0.0f, yaw = 0.0f;
     attitude_get_euler(&roll, &pitch, &yaw);
@@ -189,6 +245,16 @@ static void print_line(void)
            e.valid ? "OK" : "--", pair_count(e.r.pair_mask), NPAIR,
            rms, (long)lroundf(e.yaw));
 
+#ifdef TDOA_DEBUG
+    printf(" | TDOA");
+    for (int p = 0; p < NPAIR; p++) {
+        if (e.r.pair_mask & (uint8_t)(1u << p)) {
+            printf(" %d~%d=%+.1f/%.2f", doa_pair_idx[p][0], doa_pair_idx[p][1],
+                   (double)e.r.tdoa_us[p], (double)e.r.pair_conf[p]);
+        }
+    }
+#endif
+
 #if MIC_NUM == 2
     if (e.r.valid) {
         printf(" | 镜像 %+4ld", (long)lroundf(e.r.mirror_az_deg));
@@ -231,9 +297,11 @@ static void self_check(void)
         ac[c] = sqrt(s2 / (double)W);
 
         const float dbfs = 20.0f * log10f((float)(ac[c] / 8388608.0) + 1e-9f);
-        /* ICS-43434 本身直流偏置就能到满量程 30%，所以"悬空"不能看直流/交流比，
-         * 看交流有效值有没有到"一点声音都没有"的程度（< -70 dBFS 加上大直流） */
-        const bool dead = (ac[c] < 3000.0) && (fabs(dc[c]) > 200000.0);
+        /* ICS-43434 本身直流偏置就能到满量程 30%，不能用直流大小判断；
+         * 正常房间里交流有效值总有几万（-30~-50 dBFS），
+         * 交流 < 2000（约 -72 dBFS）就是这一路没数据：
+         * 悬空会是"大直流 + AC≈0"，没接 SD 线则是恒 -1（AC=0, 直流=-1），两者都要报。 */
+        const bool dead = (ac[c] < 2000.0);
         printf("  M%d: 峰峰 %8ld ~ %8ld  直流 %9.0f  AC %8.0f (%5.1f dBFS)%s\n",
                c, (long)lo[c], (long)hi[c], dc[c], ac[c], (double)dbfs,
                dead ? "  <- 疑似悬空" : "");
@@ -258,11 +326,12 @@ static void self_check(void)
 
     /* 结论 */
     if (floating == MIC_NUM) {
-        printf("  [X] %d 路全是「大直流 + 没交流」-> 数据线上没有麦克风在驱动。\n", MIC_NUM);
-        printf("      检查: VDD=3V3 / GND / SCK=GPIO%d / WS=GPIO%d / SD=GPIO%d, 以及 LR 脚有没有悬空\n",
-               PIN_I2S_BCLK, PIN_I2S_WS, PIN_I2S_SD_A);
+        printf("  [X] %d 路都没有信号 -> 数据线上没有麦克风在驱动。\n", MIC_NUM);
+        printf("      检查: VDD=3V3 / GND / SCK=GPIO%d / WS=GPIO%d / SD_A=GPIO%d%s, 以及 LR 脚有没有悬空\n",
+               PIN_I2S_BCLK, PIN_I2S_WS, PIN_I2S_SD_A,
+               MIC_HAS_PORT_B ? " / SD_B=GPIO10" : "");
     } else if (floating > 0) {
-        printf("  [!] 有 %d 路疑似悬空（上面标了 <- 的那几路）\n", floating);
+        printf("  [!] 有 %d 路没有信号（上面标了 <- 的那几路）\n", floating);
     } else {
         printf("  [OK] %d 路麦克风都在输出声音\n", MIC_NUM);
     }
@@ -271,7 +340,7 @@ static void self_check(void)
         printf("  [OK] 两路是同一个声音源（GCC-PHAT 置信度 %.2f）\n", (double)r.pair_conf[0]);
     } else {
         printf("  [!] 两路相干性偏低 (conf %.2f): 让手机外放白噪声再复位一次；\n"
-               "      如果一直上不去, 检查两颗麦的 LR 脚是不是一个接 GND、一个接 3V3\n",
+               "      如果一直上不去, 检查同一条 SD 线上两颗麦的 LR 脚是不是一个接 GND、一个接 3V3\n",
                (double)r.pair_conf[0]);
     }
 
@@ -344,7 +413,6 @@ void app_main(void)
         ESP_LOGE(TAG, "IMU 初始化失败 (%s)，测向仍然可用，但没有姿态参考", esp_err_to_name(err));
     }
 
-    speech_stream_init();
     err = mic_array_init(on_mic_block);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "麦克风初始化失败: %s", esp_err_to_name(err));

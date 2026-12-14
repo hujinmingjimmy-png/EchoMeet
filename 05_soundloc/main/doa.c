@@ -1,4 +1,4 @@
-﻿#include "doa.h"
+#include "doa.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -26,7 +26,7 @@ const uint8_t doa_pair_idx[DOA_PAIR_NUM][2] = {
 #endif
 
 static float s_pos[MIC_NUM][3];         /* 阵列坐标 (m) */
-static int   s_trim[MIC_NUM];           /* 每通道帧偏移补偿 (采样) */
+static float s_trim[MIC_NUM];           /* 每通道帧偏移补偿 (采样, 可分数) */
 static float s_hann[N];
 static int   s_klo, s_khi;              /* 分析频带 bin */
 static int   s_maxlag;                  /* GCC 搜索窗口 (采样) */
@@ -59,8 +59,8 @@ void doa_init(void)
     /* 跨通道帧偏移：同一根 SD 线上的两只麦克风共用一个 I2S 通道，
      * 另一条线上的一对共用另一个通道，两个通道之间可能有整数帧偏移。 */
 #if MIC_HAS_PORT_B
-    s_trim[2] = I2S_TRIM_SAMPLES;
-    s_trim[3] = I2S_TRIM_SAMPLES;
+    s_trim[2] = (float)I2S_TRIM_SAMPLES;
+    s_trim[3] = (float)I2S_TRIM_SAMPLES;
 #endif
 
     for (int i = 0; i < N; i++) {
@@ -211,15 +211,16 @@ static void pair_tdoa(int i, int j, float *tau_s, float *conf_out)
     }
     if (den > 1e-6) {
         const float tau_ref = (float)(-((double)N / (double)TWO_PI_F) * num / den);
-        if (fabsf(tau_ref - tau) < 1.0f) {
+        if (fabsf(tau_ref - tau) < 1.0f &&
+            fabsf(tau_ref) <= (float)s_maxlag + 0.5f) {
             tau = tau_ref;
         } else {
-            conf *= 0.5f;           /* 相位与相关峰不一致，降权 */
+            conf *= 0.5f;           /* 相位与相关峰不一致/超出搜索窗，降权 */
         }
     }
 
     /* 扣掉已知的通道帧偏移 */
-    tau -= (float)(s_trim[i] - s_trim[j]);
+    tau -= (s_trim[i] - s_trim[j]);
 
     /* 注意符号：r(k) = IFFT{X_i·conj(X_j)} 的峰位是 δ = t_i - t_j
      * （i 比 j 晚到 δ>0）。对外约定是 τ_ij = t_j - t_i（>0 表示 i 早到），
@@ -230,6 +231,203 @@ static void pair_tdoa(int i, int j, float *tau_s, float *conf_out)
 }
 
 /* ------------------------- 方向求解 ------------------------- */
+
+static bool solve3x3(const float A[3][3], const float b[3], float x[3])
+{
+    const float det =
+        A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+        A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+        A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+    if (fabsf(det) < 1e-24f) {
+        return false;
+    }
+    for (int col = 0; col < 3; col++) {
+        float Mm[3][3];
+        memcpy(Mm, A, sizeof(Mm));
+        for (int r = 0; r < 3; r++) {
+            Mm[r][col] = b[r];
+        }
+        const float d =
+            Mm[0][0] * (Mm[1][1] * Mm[2][2] - Mm[1][2] * Mm[2][1]) -
+            Mm[0][1] * (Mm[1][0] * Mm[2][2] - Mm[1][2] * Mm[2][0]) +
+            Mm[0][2] * (Mm[1][0] * Mm[2][1] - Mm[1][1] * Mm[2][0]);
+        x[col] = d / det;
+    }
+    return true;
+}
+
+/* 平面波模型 u·(r_i - r_j) = c·τ_ij 的加权最小二乘解，u 归一化为单位向量 */
+static bool ls_solve_unit(const doa_result_t *r, uint8_t mask, float dir[3], int *used_out)
+{
+    float M[3][3] = {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
+    float v[3] = {0.0f, 0.0f, 0.0f};
+    int used = 0;
+
+    for (int p = 0; p < DOA_PAIR_NUM; p++) {
+        if ((mask & (uint8_t)(1u << p)) == 0) {
+            continue;
+        }
+        const int a = doa_pair_idx[p][0], b = doa_pair_idx[p][1];
+        float A[3];
+        for (int k = 0; k < 3; k++) {
+            A[k] = s_pos[a][k] - s_pos[b][k];
+        }
+        const float rhs = SOUND_SPEED_MPS * r->tdoa_us[p] * 1e-6f;
+        const float w = r->pair_conf[p] * r->pair_conf[p];
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) {
+                M[i][j] += w * A[i] * A[j];
+            }
+            v[i] += w * A[i] * rhs;
+        }
+        used++;
+    }
+    *used_out = used;
+    if (used < 3) {
+        return false;
+    }
+
+    /* 轻微正则化：共面阵列的 z 行为 0，靠它保证可解（解出 uz≈0） */
+    const float tr = M[0][0] + M[1][1] + M[2][2];
+    const float lam = 1e-3f * tr + 1e-12f;
+    M[0][0] += lam;
+    M[1][1] += lam;
+    M[2][2] += lam;
+
+    float u[3];
+    if (!solve3x3(M, v, u)) {
+        return false;
+    }
+    float norm = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    if (norm < 1e-6f || norm > 5.0f) {
+        return false;
+    }
+    for (int k = 0; k < 3; k++) {
+        dir[k] = u[k] / norm;
+    }
+    return true;
+}
+
+/* 平面波模型的加权 RMS 残差 (mm) */
+static float plane_resid_mm(const doa_result_t *r, uint8_t mask, const float dir[3])
+{
+    float res2 = 0.0f, wsum = 0.0f;
+    for (int p = 0; p < DOA_PAIR_NUM; p++) {
+        if ((mask & (uint8_t)(1u << p)) == 0) {
+            continue;
+        }
+        const int a = doa_pair_idx[p][0], b = doa_pair_idx[p][1];
+        float A[3];
+        for (int k = 0; k < 3; k++) {
+            A[k] = s_pos[a][k] - s_pos[b][k];
+        }
+        const float rhs = SOUND_SPEED_MPS * r->tdoa_us[p] * 1e-6f;
+        const float w = r->pair_conf[p] * r->pair_conf[p];
+        const float rv = (A[0] * dir[0] + A[1] * dir[1] + A[2] * dir[2]) - rhs;
+        res2 += w * rv * rv;
+        wsum += w;
+    }
+    return sqrtf(res2 / (wsum + 1e-9f)) * 1000.0f;
+}
+
+/* 近场精修：球面波模型下 |s-r_i| 的差而不是平面波投影。
+ * 以远场方向 ±0.5m 处为初值做 Gauss-Newton 解声源位置 s（3 个未知数），
+ * 方向取 s/|s|。近场（20~50cm）时能修正距离差曲率带来的几度偏差；
+ * 远场时 s 会收敛到远处，方向与远场解基本一致。失败则返回 false。 */
+#if DOA_NEARFIELD
+static bool refine_nearfield(const doa_result_t *r, uint8_t mask, const float u0[3],
+                             float dir_out[3], float *resid_mm_out, float *range_out)
+{
+    const float c = SOUND_SPEED_MPS;
+    float s[3] = {u0[0] * 0.5f, u0[1] * 0.5f, u0[2] * 0.5f};
+
+    for (int it = 0; it < 12; it++) {
+        float M[3][3] = {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
+        float g[3] = {0.0f, 0.0f, 0.0f};
+        for (int p = 0; p < DOA_PAIR_NUM; p++) {
+            if ((mask & (uint8_t)(1u << p)) == 0) {
+                continue;
+            }
+            const int a = doa_pair_idx[p][0], b = doa_pair_idx[p][1];
+            float da[3], db[3];
+            for (int k = 0; k < 3; k++) {
+                da[k] = s[k] - s_pos[a][k];
+                db[k] = s[k] - s_pos[b][k];
+            }
+            const float la = sqrtf(da[0] * da[0] + da[1] * da[1] + da[2] * da[2]) + 1e-9f;
+            const float lb = sqrtf(db[0] * db[0] + db[1] * db[1] + db[2] * db[2]) + 1e-9f;
+            /* τ_ij = (|s-r_j| - |s-r_i|)/c */
+            const float f = (lb - la) - c * r->tdoa_us[p] * 1e-6f;
+            float J[3];
+            for (int k = 0; k < 3; k++) {
+                J[k] = db[k] / lb - da[k] / la;
+            }
+            const float w = r->pair_conf[p] * r->pair_conf[p];
+            for (int i = 0; i < 3; i++) {
+                for (int j = 0; j < 3; j++) {
+                    M[i][j] += w * J[i] * J[j];
+                }
+                g[i] += w * J[i] * f;
+            }
+        }
+        const float tr = M[0][0] + M[1][1] + M[2][2];
+        const float lam = 1e-9f * tr + 1e-15f;
+        M[0][0] += lam;
+        M[1][1] += lam;
+        M[2][2] += lam;
+        const float rhs3[3] = {-g[0], -g[1], -g[2]};
+        float ds[3];
+        if (!solve3x3(M, rhs3, ds)) {
+            return false;
+        }
+        s[0] += ds[0];
+        s[1] += ds[1];
+        s[2] += ds[2];
+        float n = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+        if (n < 0.05f) {
+            const float k = 0.05f / (n + 1e-9f);
+            s[0] *= k; s[1] *= k; s[2] *= k;
+        } else if (n > 10.0f) {
+            const float k = 10.0f / n;
+            s[0] *= k; s[1] *= k; s[2] *= k;
+        }
+        if (fabsf(ds[0]) + fabsf(ds[1]) + fabsf(ds[2]) < 1e-5f) {
+            break;
+        }
+    }
+    const float n = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+    if (!(n > 1e-6f) || n > 1e6f) {
+        return false;
+    }
+    const float dir[3] = {s[0] / n, s[1] / n, s[2] / n};
+    if (u0[0] * dir[0] + u0[1] * dir[1] + u0[2] * dir[2] < 0.5f) {
+        return false;               /* 与远场解偏太远，认为没收敛，放弃 */
+    }
+
+    float res2 = 0.0f, wsum = 0.0f;
+    for (int p = 0; p < DOA_PAIR_NUM; p++) {
+        if ((mask & (uint8_t)(1u << p)) == 0) {
+            continue;
+        }
+        const int a = doa_pair_idx[p][0], b = doa_pair_idx[p][1];
+        float da[3], db[3];
+        for (int k = 0; k < 3; k++) {
+            da[k] = s[k] - s_pos[a][k];
+            db[k] = s[k] - s_pos[b][k];
+        }
+        const float la = sqrtf(da[0] * da[0] + da[1] * da[1] + da[2] * da[2]) + 1e-9f;
+        const float lb = sqrtf(db[0] * db[0] + db[1] * db[1] + db[2] * db[2]) + 1e-9f;
+        const float f = (lb - la) - c * r->tdoa_us[p] * 1e-6f;
+        const float w = r->pair_conf[p] * r->pair_conf[p];
+        res2 += w * f * f;
+        wsum += w;
+    }
+    *resid_mm_out = sqrtf(res2 / (wsum + 1e-9f)) * 1000.0f;
+    *range_out = n;
+    memcpy(dir_out, dir, sizeof(dir));
+    return true;
+}
+#endif
 
 void doa_process(const int32_t *const ch[MIC_NUM], doa_result_t *out)
 {
@@ -319,95 +517,84 @@ void doa_process(const int32_t *const ch[MIC_NUM], doa_result_t *out)
     out->valid = true;
 #else
     /* 3. 加权最小二乘解 u（单位向量）：u·(r_i - r_j) = c·τ_ij */
-    float M[3][3] = {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
-    float v[3] = {0.0f, 0.0f, 0.0f};
+    uint8_t mask = out->pair_mask;
     int used = 0;
+    if (!ls_solve_unit(out, mask, out->dir, &used)) {
+        out->valid = false;
+        return;
+    }
 
-    for (int p = 0; p < DOA_PAIR_NUM; p++) {
-        if ((out->pair_mask & (uint8_t)(1u << p)) == 0) {
-            continue;
-        }
-        const int a = doa_pair_idx[p][0], b = doa_pair_idx[p][1];
-        float A[3];
-        for (int k = 0; k < 3; k++) {
-            A[k] = s_pos[a][k] - s_pos[b][k];
-        }
-        const float rhs = SOUND_SPEED_MPS * out->tdoa_us[p] * 1e-6f;
-        const float w = out->pair_conf[p] * out->pair_conf[p];
-        for (int r = 0; r < 3; r++) {
-            for (int c = 0; c < 3; c++) {
-                M[r][c] += w * A[r] * A[c];
+    /* 3b. 鲁棒剔除：残差明显大于其他配对的离群对，去掉后重解（最多剔 2 对） */
+    for (int pass = 0; pass < 2 && used >= 4; pass++) {
+        float res2 = 0.0f, wsum = 0.0f, worst_r = 0.0f;
+        int worst_p = -1;
+        for (int p = 0; p < DOA_PAIR_NUM; p++) {
+            if ((mask & (uint8_t)(1u << p)) == 0) {
+                continue;
             }
-            v[r] += w * A[r] * rhs;
+            const int a = doa_pair_idx[p][0], b = doa_pair_idx[p][1];
+            float A[3];
+            for (int k = 0; k < 3; k++) {
+                A[k] = s_pos[a][k] - s_pos[b][k];
+            }
+            const float rhs = SOUND_SPEED_MPS * out->tdoa_us[p] * 1e-6f;
+            const float rv = fabsf((A[0] * out->dir[0] + A[1] * out->dir[1] +
+                                    A[2] * out->dir[2]) - rhs);
+            const float w = out->pair_conf[p] * out->pair_conf[p];
+            res2 += w * rv * rv;
+            wsum += w;
+            if (rv > worst_r) {
+                worst_r = rv;
+                worst_p = p;
+            }
         }
-        used++;
-    }
-
-    if (used < 3) {
-        out->valid = false;
-        return;
-    }
-
-    /* 轻微正则化：共面阵列的 z 行为 0，靠它保证可解（解出 uz≈0） */
-    const float tr = M[0][0] + M[1][1] + M[2][2];
-    const float lam = 1e-3f * tr + 1e-12f;
-    M[0][0] += lam;
-    M[1][1] += lam;
-    M[2][2] += lam;
-
-    /* 克莱姆法则解 3x3 */
-    const float det =
-        M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) -
-        M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
-        M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
-    if (fabsf(det) < 1e-18f) {
-        out->valid = false;
-        return;
-    }
-
-    float u[3];
-    for (int col = 0; col < 3; col++) {
-        float Mm[3][3];
-        memcpy(Mm, M, sizeof(M));
-        for (int r = 0; r < 3; r++) {
-            Mm[r][col] = v[r];
+        const float rms = sqrtf(res2 / (wsum + 1e-12f));
+        if (worst_p < 0 || worst_r < DOA_RESID_MM_OK * 0.001f || worst_r < 2.0f * rms) {
+            break;
         }
-        const float d =
-            Mm[0][0] * (Mm[1][1] * Mm[2][2] - Mm[1][2] * Mm[2][1]) -
-            Mm[0][1] * (Mm[1][0] * Mm[2][2] - Mm[1][2] * Mm[2][0]) +
-            Mm[0][2] * (Mm[1][0] * Mm[2][1] - Mm[1][1] * Mm[2][0]);
-        u[col] = d / det;
+        const uint8_t m2 = mask & (uint8_t)~(1u << worst_p);
+        float d2[3];
+        int u2 = 0;
+        if (!ls_solve_unit(out, m2, d2, &u2) || u2 < 3) {
+            break;
+        }
+        if (plane_resid_mm(out, m2, d2) >= rms * 1000.0f * 0.97f) {
+            break;
+        }
+        mask = m2;
+        used = u2;
+        memcpy(out->dir, d2, sizeof(d2));
     }
+    out->pair_mask = mask;
 
-    float norm = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-    if (norm < 1e-6f || norm > 5.0f) {
-        out->valid = false;
-        return;
+    /* 3c. 近场球面波精修（失败则保留远场解） */
+    float resid_mm = plane_resid_mm(out, mask, out->dir);
+#if DOA_NEARFIELD
+    float dir_nf[3], resid_nf = 0.0f, range_nf = 0.0f;
+    const bool nf_ok = refine_nearfield(out, mask, out->dir, dir_nf, &resid_nf, &range_nf);
+#ifdef DOA_DEBUG_NF
+    extern int printf(const char *, ...);
+    printf("  [nf] plane=%.2fmm ok=%d range=%.3fm nfres=%.2fmm far=(%.3f %.3f %.3f) nf=(%.3f %.3f %.3f) mask=%02x\n",
+           (double)resid_mm, (int)nf_ok, (double)range_nf, (double)resid_nf,
+           (double)out->dir[0], (double)out->dir[1], (double)out->dir[2],
+           (double)dir_nf[0], (double)dir_nf[1], (double)dir_nf[2], (unsigned)mask);
+#endif
+    if (nf_ok &&
+        range_nf <= DOA_NEARFIELD_MAX_RANGE_M &&
+        resid_nf <= DOA_NEARFIELD_RESID_RATIO * resid_mm) {
+        memcpy(out->dir, dir_nf, sizeof(dir_nf));
+        resid_mm = resid_nf;
     }
-    for (int k = 0; k < 3; k++) {
-        out->dir[k] = u[k] / norm;
-    }
+#endif
+    out->resid_mm = resid_mm;
 
     /* 4. 残差 → 置信度 */
-    float res2 = 0.0f, wsum = 0.0f, conf_sum = 0.0f;
+    float conf_sum = 0.0f;
     for (int p = 0; p < DOA_PAIR_NUM; p++) {
-        if ((out->pair_mask & (uint8_t)(1u << p)) == 0) {
-            continue;
+        if (mask & (uint8_t)(1u << p)) {
+            conf_sum += out->pair_conf[p];
         }
-        const int a = doa_pair_idx[p][0], b = doa_pair_idx[p][1];
-        float A[3];
-        for (int k = 0; k < 3; k++) {
-            A[k] = s_pos[a][k] - s_pos[b][k];
-        }
-        const float rhs = SOUND_SPEED_MPS * out->tdoa_us[p] * 1e-6f;
-        const float w = out->pair_conf[p] * out->pair_conf[p];
-        const float r = (A[0] * out->dir[0] + A[1] * out->dir[1] + A[2] * out->dir[2]) - rhs;
-        res2 += w * r * r;
-        wsum += w;
-        conf_sum += out->pair_conf[p];
     }
-    out->resid_mm = sqrtf(res2 / (wsum + 1e-9f)) * 1000.0f;
-
     const float fit = 1.0f / (1.0f + (out->resid_mm / DOA_RESID_MM_OK) * (out->resid_mm / DOA_RESID_MM_OK));
     out->conf = (conf_sum / (float)used) * fit;
     out->valid = true;

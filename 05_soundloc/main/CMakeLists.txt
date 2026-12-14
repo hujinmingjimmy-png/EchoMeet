@@ -2,7 +2,6 @@ idf_component_register(
     SRCS
         "main.c"
         "mic_array.c"
-        "speech_stream.c"
         "imu.c"
         "attitude.c"
         "fft.c"
@@ -19,5 +18,4 @@ idf_component_register(
         esp_driver_gpio
         nvs_flash
         esp_timer
-        mbedtls
 )

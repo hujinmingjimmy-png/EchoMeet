@@ -62,6 +62,10 @@ static float ang_err_deg(const float a[3], const float b[3])
 #define SRC_LEN (N + 4 * FLT_K)
 static float s_src[SRC_LEN];
 
+/* 近场声源（球面波）模式：声源坐标 s_near_src (m) */
+static int   s_near_mode;
+static float s_near_src[3];
+
 static float sincf(float x)
 {
     if (fabsf(x) < 1e-9f) {
@@ -80,8 +84,20 @@ static void make_wave(const float p[3], float snr, int32_t out[MIC_NUM][N])
     for (int c = 0; c < MIC_NUM; c++) {
         /* 相对阵列原点的传播时延，折算成采样数；声源一侧的麦克风提前收到 */
         /* 声源一侧的麦克风提前收到，所以取负号（和 host_2mic.c 一致） */
-        const float d = -(p[0] * s_pos[c][0] + p[1] * s_pos[c][1] + p[2] * s_pos[c][2])
-                        / SOUND_SPEED_MPS * FS;
+        float d;
+        if (s_near_mode) {
+            const float dx = s_near_src[0] - s_pos[c][0];
+            const float dy = s_near_src[1] - s_pos[c][1];
+            const float dz = s_near_src[2] - s_pos[c][2];
+            const float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+            const float r0 = sqrtf(s_near_src[0] * s_near_src[0] +
+                                   s_near_src[1] * s_near_src[1] +
+                                   s_near_src[2] * s_near_src[2]);
+            d = (dist - r0) / SOUND_SPEED_MPS * FS;
+        } else {
+            d = -(p[0] * s_pos[c][0] + p[1] * s_pos[c][1] + p[2] * s_pos[c][2])
+                / SOUND_SPEED_MPS * FS;
+        }
         const int I = (int)floorf(d);
         const float f = d - (float)I;
 
@@ -273,5 +289,69 @@ int main(void)
             print_pairs(&r, sig, p);
         }
     }
+
+    /* ---------------- 近场（球面波）测试 ---------------- */
+    printf("\n--- 近场测试 (球面波声源, 距阵列中心 R, DOA_NEARFIELD=%d) ---\n",
+           DOA_NEARFIELD);
+    printf("%-6s %-4s %-9s %-9s %-9s %-8s\n",
+           "R(m)", "SNR", "有效帧", "中位误差", "90%误差", "平均conf");
+    const float rads[] = {0.25f, 0.5f, 1.0f, 3.0f};
+    const float near_snr[] = {20.0f, 10.0f};
+    for (int ri = 0; ri < 4; ri++) {
+        for (int si = 0; si < 2; si++) {
+            static float errs[512];
+            int ne = 0, nvalid = 0, ntot = 0;
+            float csum = 0.0f;
+            s_near_mode = 1;
+            for (int az = 0; az < 360; az += 30) {
+                const int els[] = {-30, 0, 30, 60};
+                for (int ei = 0; ei < 4; ei++) {
+                    for (int trial = 0; trial < 2; trial++) {
+                        float p[3];
+                        dir_from_az_el((float)az, (float)els[ei], p);
+                        for (int k = 0; k < 3; k++) {
+                            s_near_src[k] = p[k] * rads[ri];
+                        }
+                        static int32_t sig[MIC_NUM][N];
+                        make_wave(p, near_snr[si], sig);
+                        const int32_t *ch[MIC_NUM] = {sig[0], sig[1], sig[2], sig[3]};
+                        doa_result_t r;
+                        doa_process(ch, &r);
+                        ntot++;
+                        if (getenv("NFDBG") && (az == 0 || az == 90 || az == 180 || az == 270) &&
+                            els[ei] == 0 && trial == 0) {
+                            printf("  R=%.2f SNR=%.0f true az=%d el=0 -> est az=%.1f el=%.1f err=%.2f res=%.2fmm conf=%.2f\n",
+                                   (double)rads[ri], (double)near_snr[si], az,
+                                   (double)r.az_deg, (double)r.el_deg,
+                                   (double)ang_err_deg(r.dir, p), (double)r.resid_mm, (double)r.conf);
+                        }
+                        if (r.valid && r.conf > 0.45f) {
+                            if (ne < 512) {
+                                errs[ne++] = ang_err_deg(r.dir, p);
+                            }
+                            nvalid++;
+                            csum += r.conf;
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < ne; i++) {
+                for (int j = i + 1; j < ne; j++) {
+                    if (errs[j] < errs[i]) {
+                        const float t = errs[i];
+                        errs[i] = errs[j];
+                        errs[j] = t;
+                    }
+                }
+            }
+            const float med = (ne > 0) ? errs[ne / 2] : -1.0f;
+            const float p90 = (ne > 0) ? errs[(ne * 9) / 10] : -1.0f;
+            printf("%-6.2f %-4.0f %3d/%-5d %-9.2f %-9.2f %.2f\n",
+                   (double)rads[ri], (double)near_snr[si], nvalid, ntot,
+                   (double)med, (double)p90,
+                   (double)(nvalid ? csum / (float)nvalid : 0.0f));
+        }
+    }
+    s_near_mode = 0;
     return 0;
 }
