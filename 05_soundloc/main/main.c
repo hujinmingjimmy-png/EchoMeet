@@ -90,6 +90,41 @@ static inline int pair_count(uint8_t mask)
     return n;
 }
 
+/* 把 az/el 变成人能直接读的方位短语，例如 "左前 35° (仰角 +8°)"。
+ * az 正前 0°、右为正、左为负；返回的角度是偏离正前的水平夹角。 */
+static const char *az_sector(float az)
+{
+    if (az >= -22.5f && az < 22.5f) {
+        return "正前";
+    }
+    if (az >= 22.5f && az < 67.5f) {
+        return "右前";
+    }
+    if (az >= 67.5f && az < 112.5f) {
+        return "正右";
+    }
+    if (az >= 112.5f && az < 157.5f) {
+        return "右后";
+    }
+    if (az >= 157.5f || az < -157.5f) {
+        return "正后";
+    }
+    if (az >= -157.5f && az < -112.5f) {
+        return "左后";
+    }
+    if (az >= -112.5f && az < -67.5f) {
+        return "正左";
+    }
+    return "左前";
+}
+
+static void dir_text(float az, float el, char *buf, size_t n)
+{
+    const int a = (int)lroundf(fabsf(az));
+    const int e = (int)lroundf(el);
+    snprintf(buf, n, "%s %d° (仰角 %+d°)", az_sector(az), a, e);
+}
+
 static void publish(const estimate_t *e)
 {
     portENTER_CRITICAL(&s_est_mux);
@@ -122,7 +157,7 @@ static void on_mic_block(const int32_t *const ch[MIC_NUM], int frames)
     doa_process(s_win_ptr, &e.r);
     e.t_us = esp_timer_get_time();
 
-    if (e.r.valid) {
+    if (e.r.valid && e.r.conf >= DOA_DISPLAY_CONF_MIN) {
         if (e.t_us - s_dir_t_us > 300000) {
             s_dir_cnt = 0;              /* 声音中断较久，丢弃旧历史 */
         }
@@ -181,26 +216,39 @@ static void on_mic_block(const int32_t *const ch[MIC_NUM], int frames)
     e.world_az_deg = atan2f(e.world_dir[0], e.world_dir[1]) * RAD2DEG;
     e.world_el_deg = asinf(e.world_dir[2] > 1.0f ? 1.0f
                            : (e.world_dir[2] < -1.0f ? -1.0f : e.world_dir[2])) * RAD2DEG;
-    e.valid = e.r.valid && e.r.conf > DOA_EVENT_CONF_MIN;
+    e.valid = e.r.valid && e.r.conf > DOA_DISPLAY_CONF_MIN &&
+              max_rms_db(&e.r) > DOA_DISPLAY_RMS_DB;
+#if MIC_NUM > 2
+    if (pair_count(e.r.pair_mask) < DOA_MIN_PAIRS) {
+        e.valid = false;
+    }
+#endif
 
     publish(&e);
 
     /* 声音事件：电平够 + 方向可信 */
     static int64_t t_last_evt;
-    if (e.valid && max_rms_db(&e.r) > DOA_EVENT_RMS_DB &&
+    bool evt_ok = e.r.valid && e.r.conf > DOA_EVENT_CONF_MIN &&
+                  max_rms_db(&e.r) > DOA_EVENT_RMS_DB &&
+                  (MIC_NUM <= 2 || pair_count(e.r.pair_mask) >= DOA_MIN_PAIRS);
+    if (evt_ok &&
         (e.t_us - t_last_evt) > 200000) {
         t_last_evt = e.t_us;
 #if MIC_NUM == 2
+        char dirbuf[64];
+        dir_text(e.r.az_deg, e.r.el_deg, dirbuf, sizeof(dirbuf));
         printf("[SOUND] az=%+4d el=%+4d conf=%3d%%  世界系 az=%+4d"
-               "  (镜像 %+4d = 前后分不开)\n",
+               "  (镜像 %+4d = 前后分不开)  方位: %s\n",
                (int)lroundf(e.r.az_deg), (int)lroundf(e.r.el_deg),
                (int)lroundf(e.r.conf * 100.0f),
-               (int)lroundf(e.world_az_deg), (int)lroundf(e.r.mirror_az_deg));
+               (int)lroundf(e.world_az_deg), (int)lroundf(e.r.mirror_az_deg), dirbuf);
 #else
-        printf("[SOUND] az=%+4d el=%+4d conf=%3d%% resid=%4dmm  世界系 az=%+4d el=%+4d\n",
-               (int)lroundf(e.r.az_deg), (int)lroundf(e.r.el_deg),
-               (int)lroundf(e.r.conf * 100.0f), (int)lroundf(e.r.resid_mm),
-               (int)lroundf(e.world_az_deg), (int)lroundf(e.world_el_deg));
+        char dirbuf[64], wdirbuf[64];
+        dir_text(e.r.az_deg, e.r.el_deg, dirbuf, sizeof(dirbuf));
+        dir_text(e.world_az_deg, e.world_el_deg, wdirbuf, sizeof(wdirbuf));
+        printf("[SOUND] 方位: %s  conf=%3d%% resid=%4dmm  (az=%+4d el=%+4d)  世界系: %s\n",
+               dirbuf, (int)lroundf(e.r.conf * 100.0f), (int)lroundf(e.r.resid_mm),
+               (int)lroundf(e.r.az_deg), (int)lroundf(e.r.el_deg), wdirbuf);
 #endif
     }
 }
@@ -231,15 +279,21 @@ static void print_line(void)
     portEXIT_CRITICAL(&s_est_mux);
 
     char rms[48];
+    char dirbuf[64];
     int n = 0;
     rms[0] = '\0';
+    dirbuf[0] = '\0';
     for (int c = 0; c < MIC_NUM && n < (int)sizeof(rms) - 6; c++) {
         n += snprintf(rms + n, sizeof(rms) - (size_t)n, " %3ld",
                       (long)lroundf(e.r.rms_db[c]));
     }
 
-    printf("%8ld ms | az %+4ld el %+4ld | conf %3ld%% res %3ld mm | %s %d/%d | rms%s | yaw %+5ld",
+    if (e.valid) {
+        dir_text(e.r.az_deg, e.r.el_deg, dirbuf, sizeof(dirbuf));
+    }
+    printf("%8ld ms | 方位 %s | az %+4ld el %+4ld | conf %3ld%% res %3ld mm | %s %d/%d | rms%s | yaw %+5ld",
            (long)(e.t_us / 1000),
+           e.valid ? dirbuf : "--",
            (long)lroundf(e.r.az_deg), (long)lroundf(e.r.el_deg),
            (long)lroundf(e.r.conf * 100.0f), (long)lroundf(e.r.resid_mm),
            e.valid ? "OK" : "--", pair_count(e.r.pair_mask), NPAIR,
@@ -320,8 +374,10 @@ static void self_check(void)
                (double)(r.tdoa_us[p] * 1e-6f * SOUND_SPEED_MPS * 1000.0f));
     }
     if (r.valid) {
-        printf("  本次解: az %+.1f  el %+.1f  conf %.2f\n",
-               (double)r.az_deg, (double)r.el_deg, (double)r.conf);
+        char dirbuf[64];
+        dir_text(r.az_deg, r.el_deg, dirbuf, sizeof(dirbuf));
+        printf("  本次解: %s  (az %+.1f  el %+.1f  conf %.2f)\n",
+               dirbuf, (double)r.az_deg, (double)r.el_deg, (double)r.conf);
     }
 
     /* 结论 */
@@ -358,6 +414,7 @@ static void print_guide(void)
 {
     printf("\n================ 怎么测 ================\n");
     printf(" 1) 串口 115200。每 200 ms 一行: az 是水平角, 正前方 0, 右为正, 左为负\n");
+    printf("    方括号里的「方位」就是可读版: 例如 左前 35° = 正前方往左偏 35°\n");
     printf(" 2) 拿手机外放白噪声/音乐, 在阵列正前方左右各 45 度范围内慢慢移动\n");
     printf("    串口 az 应该跟着变: 声音偏左 -> az 为负, 偏右 -> 正\n");
 #if MIC_NUM == 2
@@ -399,6 +456,7 @@ void app_main(void)
     printf("=========================================\n");
 
     doa_init();
+    doa_set_smoothing(DOA_SMOOTH_FRAMES);
     attitude_init();
     ESP_LOGI(TAG, "doa/attitude 初始化完成");
 

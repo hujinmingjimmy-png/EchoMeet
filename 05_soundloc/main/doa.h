@@ -32,6 +32,8 @@ typedef struct {
 } doa_result_t;
 
 void doa_init(void);
+/* 开启 TDOA 时间中值滤波（帧数 1..7，1=关闭）。固件用；PC 主机自测不调用即保持原样。 */
+void doa_set_smoothing(int frames);
 
 /* ch[c] 指向第 c 个麦克风的 MIC_WINDOW_FRAMES 个 24bit 左对齐样本 */
 void doa_process(const int32_t *const ch[MIC_NUM], doa_result_t *out);

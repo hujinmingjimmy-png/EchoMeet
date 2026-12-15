@@ -30,6 +30,14 @@ static float s_trim[MIC_NUM];           /* 每通道帧偏移补偿 (采样, 可
 static float s_hann[N];
 static int   s_klo, s_khi;              /* 分析频带 bin */
 static int   s_maxlag;                  /* GCC 搜索窗口 (采样) */
+static float s_pair_max_s[DOA_PAIR_NUM]; /* 每对最大物理声程差时间 (s) */
+
+/* TDOA 时间中值滤波历史（帧数 1 = 关闭；由主程序 doa_set_smoothing 打开） */
+#define TDOA_HIST_MAX 7
+static int   s_smooth_n = 1;
+static float s_thist_us[DOA_PAIR_NUM][TDOA_HIST_MAX];
+static uint8_t s_thist_n[DOA_PAIR_NUM];
+static uint8_t s_thist_pos[DOA_PAIR_NUM];
 
 static float s_re[MIC_NUM][N];          /* 各通道频谱 */
 static float s_im[MIC_NUM][N];
@@ -98,11 +106,36 @@ void doa_init(void)
         s_maxlag = N / 4;
     }
 
+    /* 每对的物理上界：|τ_ij| <= |r_i - r_j| / c。
+     * 超过它只可能是反射峰、周期模糊或几何填错，直接丢弃这一对。 */
+    for (int p = 0; p < DOA_PAIR_NUM; p++) {
+        const int a = doa_pair_idx[p][0], b = doa_pair_idx[p][1];
+        const float dx = s_pos[a][0] - s_pos[b][0];
+        const float dy = s_pos[a][1] - s_pos[b][1];
+        const float dz = s_pos[a][2] - s_pos[b][2];
+        s_pair_max_s[p] = sqrtf(dx * dx + dy * dy + dz * dz) / SOUND_SPEED_MPS;
+    }
+
     ESP_LOGI(TAG, "阵列最大间距 %.1f mm, 搜索窗口 ±%d 采样, 频带 bin %d..%d (%d 个)",
              dmax * 1000.0f, s_maxlag, s_klo, s_khi, s_khi - s_klo + 1);
     for (int c = 0; c < MIC_NUM; c++) {
         ESP_LOGI(TAG, "  M%d = (%+.1f, %+.1f, %+.1f) mm", c,
                  s_pos[c][0] * 1000.0f, s_pos[c][1] * 1000.0f, s_pos[c][2] * 1000.0f);
+    }
+}
+
+void doa_set_smoothing(int frames)
+{
+    if (frames < 1) {
+        frames = 1;
+    }
+    if (frames > TDOA_HIST_MAX) {
+        frames = TDOA_HIST_MAX;
+    }
+    s_smooth_n = frames;
+    for (int p = 0; p < DOA_PAIR_NUM; p++) {
+        s_thist_n[p] = 0;
+        s_thist_pos[p] = 0;
     }
 }
 
@@ -308,10 +341,41 @@ static bool ls_solve_unit(const doa_result_t *r, uint8_t mask, float dir[3], int
     return true;
 }
 
-/* 平面波模型的加权 RMS 残差 (mm) */
+/* 拟合 TDOA 向量的整体尺度增益 g（最小化 Σw(g·A·dir - cτ)²）。
+ * 几何略有偏差或声源较近时 TDOA 可能整体偏大/偏小，方向仍然是对的；
+ * 若按单位平面波硬算残差会把置信度压得很低，这里允许一个整体增益 g。 */
+static float plane_gain(const doa_result_t *r, uint8_t mask, const float dir[3])
+{
+    double num = 0.0, den = 0.0;
+    for (int p = 0; p < DOA_PAIR_NUM; p++) {
+        if ((mask & (uint8_t)(1u << p)) == 0) {
+            continue;
+        }
+        const int a = doa_pair_idx[p][0], b = doa_pair_idx[p][1];
+        float pred = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            pred += (s_pos[a][k] - s_pos[b][k]) * dir[k];
+        }
+        const double rhs = (double)SOUND_SPEED_MPS * (double)r->tdoa_us[p] * 1e-6;
+        const double w = (double)r->pair_conf[p] * (double)r->pair_conf[p];
+        num += w * (double)pred * rhs;
+        den += w * (double)pred * (double)pred;
+    }
+    if (den < 1e-18) {
+        return 1.0f;
+    }
+    const double g = num / den;
+    if (g < 0.4 || g > 2.5) {
+        return 1.0f;
+    }
+    return (float)g;
+}
+
+/* 平面波模型的加权 RMS 残差 (mm)，带整体尺度增益 g */
 static float plane_resid_mm(const doa_result_t *r, uint8_t mask, const float dir[3])
 {
     float res2 = 0.0f, wsum = 0.0f;
+    const float g = plane_gain(r, mask, dir);
     for (int p = 0; p < DOA_PAIR_NUM; p++) {
         if ((mask & (uint8_t)(1u << p)) == 0) {
             continue;
@@ -323,7 +387,7 @@ static float plane_resid_mm(const doa_result_t *r, uint8_t mask, const float dir
         }
         const float rhs = SOUND_SPEED_MPS * r->tdoa_us[p] * 1e-6f;
         const float w = r->pair_conf[p] * r->pair_conf[p];
-        const float rv = (A[0] * dir[0] + A[1] * dir[1] + A[2] * dir[2]) - rhs;
+        const float rv = g * (A[0] * dir[0] + A[1] * dir[1] + A[2] * dir[2]) - rhs;
         res2 += w * rv * rv;
         wsum += w;
     }
@@ -458,12 +522,59 @@ void doa_process(const int32_t *const ch[MIC_NUM], doa_result_t *out)
     for (int p = 0; p < DOA_PAIR_NUM; p++) {
         float tau = 0.0f, conf = 0.0f;
         pair_tdoa(doa_pair_idx[p][0], doa_pair_idx[p][1], &tau, &conf);
+        if (fabsf(tau) > s_pair_max_s[p] * 1.02f + 5e-6f) {
+            conf = 0.0f;            /* 超出物理上界：这一对作废 */
+        }
         out->tdoa_us[p] = tau * 1e6f;
         out->pair_conf[p] = conf;
         if (conf >= DOA_PAIR_CONF_MIN) {
             out->pair_mask |= (uint8_t)(1u << p);
         }
     }
+
+    /* 2b. TDOA 时间中值滤波（4 麦）。有效对不足 3 对视为静音/丢帧，清历史。 */
+#if MIC_NUM > 2
+    if (s_smooth_n > 1) {
+        int nv = 0;
+        for (int p = 0; p < DOA_PAIR_NUM; p++) {
+            if (out->pair_mask & (uint8_t)(1u << p)) {
+                nv++;
+            }
+        }
+        if (nv < 3) {
+            for (int p = 0; p < DOA_PAIR_NUM; p++) {
+                s_thist_n[p] = 0;
+                s_thist_pos[p] = 0;
+            }
+        } else {
+            for (int p = 0; p < DOA_PAIR_NUM; p++) {
+                if ((out->pair_mask & (uint8_t)(1u << p)) == 0) {
+                    continue;
+                }
+                s_thist_us[p][s_thist_pos[p]] = out->tdoa_us[p];
+                s_thist_pos[p] = (uint8_t)((s_thist_pos[p] + 1) % s_smooth_n);
+                if (s_thist_n[p] < (uint8_t)s_smooth_n) {
+                    s_thist_n[p]++;
+                }
+                const int n = s_thist_n[p];
+                float v[TDOA_HIST_MAX];
+                for (int k = 0; k < n; k++) {
+                    v[k] = s_thist_us[p][k];
+                }
+                for (int a = 1; a < n; a++) {
+                    const float t = v[a];
+                    int b = a - 1;
+                    while (b >= 0 && v[b] > t) {
+                        v[b + 1] = v[b];
+                        b--;
+                    }
+                    v[b + 1] = t;
+                }
+                out->tdoa_us[p] = (n & 1) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+            }
+        }
+    }
+#endif
 
 #if MIC_NUM == 2
     /* ---- 两麦：只有一个 TDOA，只能定出"沿阵轴的分量" ----
@@ -528,6 +639,7 @@ void doa_process(const int32_t *const ch[MIC_NUM], doa_result_t *out)
     for (int pass = 0; pass < 2 && used >= 4; pass++) {
         float res2 = 0.0f, wsum = 0.0f, worst_r = 0.0f;
         int worst_p = -1;
+        const float gsc = plane_gain(out, mask, out->dir);
         for (int p = 0; p < DOA_PAIR_NUM; p++) {
             if ((mask & (uint8_t)(1u << p)) == 0) {
                 continue;
@@ -538,8 +650,8 @@ void doa_process(const int32_t *const ch[MIC_NUM], doa_result_t *out)
                 A[k] = s_pos[a][k] - s_pos[b][k];
             }
             const float rhs = SOUND_SPEED_MPS * out->tdoa_us[p] * 1e-6f;
-            const float rv = fabsf((A[0] * out->dir[0] + A[1] * out->dir[1] +
-                                    A[2] * out->dir[2]) - rhs);
+            const float rv = fabsf(gsc * (A[0] * out->dir[0] + A[1] * out->dir[1] +
+                                          A[2] * out->dir[2]) - rhs);
             const float w = out->pair_conf[p] * out->pair_conf[p];
             res2 += w * rv * rv;
             wsum += w;

@@ -31,7 +31,9 @@ $sound = New-Object System.Collections.Generic.List[string]
 $t0 = $null
 $lastMs = 0
 foreach ($l in $lines) {
-    if ($l -match '^\s*(\d+) ms \| az\s+([+-]?\d+) el\s+([+-]?\d+) \| conf\s+(\d+)% res\s+(\d+) mm \| (.*?) \| rms ([-	\d ]+) \|') {
+    # ASCII-only regex: the status line now has an optional human-readable
+    # direction field before az (e.g. "ms | 方位 ... | az +12 el -5 |").
+    if ($l -match '^\s*(\d+) ms \| (?:[^|]*\| )?az\s+([+-]?\d+) el\s+([+-]?\d+) \| conf\s+(\d+)% res\s+(\d+) mm \| (.*?) \| rms ([^|]+) \|') {
         $ms = [int]$Matches[1]
         if ($null -eq $t0) { $t0 = $ms }
         $lastMs = $ms
